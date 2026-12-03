@@ -1,0 +1,146 @@
+pipeline {
+    agent any
+    tools { maven 'Maven' }
+    options { timestamps(); disableConcurrentBuilds() }
+
+    parameters {
+        string(name: 'BACKEND_REPO', defaultValue: 'https://github.com/suffixscope/01_products_api.git', description: 'Backend Git URL')
+        string(name: 'FRONTEND_REPO', defaultValue: '', description: 'Actual Angular frontend Git URL')
+        string(name: 'DOCKERHUB_NAMESPACE', defaultValue: 'ajaykrish12345', description: 'Docker Hub namespace')
+        string(name: 'MANAGEMENT_HOST', defaultValue: '', description: 'Current private IP/DNS of EKS management host')
+        string(name: 'SSH_USER', defaultValue: 'ubuntu', description: 'SSH username on management host')
+        string(name: 'ANGULAR_DIST_PATH', defaultValue: 'dist', description: 'Angular build folder containing index.html')
+        string(name: 'EKS_NAMESPACE', defaultValue: 'default', description: 'Kubernetes namespace')
+    }
+
+    environment {
+        BACKEND_IMAGE = "${params.DOCKERHUB_NAMESPACE}/products-api"
+        FRONTEND_IMAGE = "${params.DOCKERHUB_NAMESPACE}/ecomm-store"
+    }
+
+    stages {
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    if (!params.FRONTEND_REPO?.trim()) error('Set FRONTEND_REPO to the real frontend Git URL.')
+                    if (!params.MANAGEMENT_HOST?.trim()) error('Set MANAGEMENT_HOST to the current management host address.')
+                }
+            }
+        }
+
+        stage('Checkout Backend') {
+            steps {
+                dir('backend') {
+                    deleteDir()
+                    git branch: 'main', url: params.BACKEND_REPO
+                }
+            }
+        }
+
+        stage('Maven Build and Verify Artifact') {
+            steps {
+                dir('backend') {
+                    sh 'mvn -B clean package -DskipTests'
+                    sh 'test -f target/products_api.jar && ls -lh target/products_api.jar'
+                }
+            }
+        }
+
+        stage('Checkout Frontend') {
+            steps {
+                dir('frontend') {
+                    deleteDir()
+                    git branch: 'main', url: params.FRONTEND_REPO
+                    sh 'test -f package.json && test -f package-lock.json'
+                    sh 'cp ../docker/frontend/Dockerfile ./Dockerfile && cp ../docker/frontend/nginx.conf ./nginx.conf'
+                }
+            }
+        }
+
+        stage('Build and Push Images') {
+            parallel {
+                stage('Backend Image') {
+                    steps {
+                        dir('backend') {
+                            withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
+                                usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                                sh '''
+                                    set +x
+                                    echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+                                    docker build -f ../docker/backend.Dockerfile -t "$BACKEND_IMAGE:$BUILD_NUMBER" -t "$BACKEND_IMAGE:latest" .
+                                    docker push "$BACKEND_IMAGE:$BUILD_NUMBER"
+                                    docker push "$BACKEND_IMAGE:latest"
+                                    docker logout
+                                '''
+                            }
+                        }
+                    }
+                }
+                stage('Frontend Image') {
+                    steps {
+                        dir('frontend') {
+                            withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
+                                usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                                sh '''
+                                    set +x
+                                    echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+                                    docker build --build-arg ANGULAR_DIST_PATH="$ANGULAR_DIST_PATH" \
+                                      -t "$FRONTEND_IMAGE:$BUILD_NUMBER" -t "$FRONTEND_IMAGE:latest" .
+                                    docker push "$FRONTEND_IMAGE:$BUILD_NUMBER"
+                                    docker push "$FRONTEND_IMAGE:latest"
+                                    docker logout
+                                '''
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Copy Manifests') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'eks-management-ssh',
+                    keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_CREDENTIAL_USER')]) {
+                    sh '''
+                        set -eu
+                        test "$SSH_CREDENTIAL_USER" = "$SSH_USER"
+                        ssh -i "$SSH_KEY" -o BatchMode=yes "$SSH_USER@$MANAGEMENT_HOST" \
+                          'mkdir -p ~/products-api-deployment/k8s'
+                        scp -i "$SSH_KEY" -o BatchMode=yes k8s/*.yaml \
+                          "$SSH_USER@$MANAGEMENT_HOST:~/products-api-deployment/k8s/"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to EKS') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'eks-management-ssh',
+                    keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_CREDENTIAL_USER')]) {
+                    sh '''
+                        set -eu
+                        ssh -i "$SSH_KEY" -o BatchMode=yes "$SSH_USER@$MANAGEMENT_HOST" "
+                          set -eu
+                          cd ~/products-api-deployment/k8s
+                          sed -i 's|IMAGE_TAG|$BUILD_NUMBER|g' backend-deployment.yaml
+                          sed -i 's|IMAGE_TAG|$BUILD_NUMBER|g' frontend-deployment.yaml
+                          kubectl apply -n '$EKS_NAMESPACE' -f configmap.yaml
+                          kubectl apply -n '$EKS_NAMESPACE' -f backend-deployment.yaml
+                          kubectl apply -n '$EKS_NAMESPACE' -f backend-service.yaml
+                          kubectl apply -n '$EKS_NAMESPACE' -f frontend-deployment.yaml
+                          kubectl apply -n '$EKS_NAMESPACE' -f frontend-service.yaml
+                          kubectl rollout status -n '$EKS_NAMESPACE' deployment/products-api-deployment --timeout=300s
+                          kubectl rollout status -n '$EKS_NAMESPACE' deployment/ecomm-store-deployment --timeout=300s
+                          kubectl get deployments,pods,services -o wide -n '$EKS_NAMESPACE'
+                        "
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success { echo 'Build, image publishing, and EKS deployment completed successfully.' }
+        failure { echo 'Pipeline failed. Review the stage logs before retrying.' }
+    }
+}
